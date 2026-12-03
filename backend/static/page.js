@@ -3,6 +3,7 @@ const kicker = document.getElementById("kicker");
 const headline = document.getElementById("headline");
 const detail = document.getElementById("detail");
 const doors = document.getElementById("doors");
+const clickButton = document.getElementById("click");
 
 let shown = null;
 let clockMark = null;
@@ -95,15 +96,16 @@ function loadBrowserWeather(state) {
       }
       const described = describeWeather(code, isDayValue === 1);
       const temperature = typeof current.temperature_2m === "number" ? current.temperature_2m : null;
+      sendTemperature(temperature);
       applyState({
         mode: "automate",
         unix: shown.unix,
         timezone: shown.timezone,
         place: place,
+        temp: typeof shown.temp === "number" ? shown.temp : null,
         weather: {
           status: described.status,
           scene: described.scene,
-          temperature_c: temperature,
           place: place.name || "Here"
         }
       });
@@ -113,12 +115,27 @@ function loadBrowserWeather(state) {
         return;
       }
       document.body.dataset.scene = "cloudy";
-      detail.textContent = "Weather unavailable";
+      detail.textContent = ["Weather unavailable", temperatureLabel(shown.temp)].filter(Boolean).join("  ·  ");
     });
 }
 
+function temperatureLabel(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "";
+  }
+  return Math.round(value) + "\u00b0C";
+}
+
 function applyState(state) {
-  shown = state;
+  const next = Object.assign({}, state);
+  if (!Object.prototype.hasOwnProperty.call(state, "temp") && shown && typeof shown.temp === "number") {
+    next.temp = shown.temp;
+  }
+  if (!next.weather && shown && shown.weather && (next.mode || "idle") === "automate" && shown.mode === "automate") {
+    next.weather = shown.weather;
+  }
+  shown = next;
+  state = next;
   if (typeof state.unix === "number") {
     clockMark = {
       unix: state.unix,
@@ -144,7 +161,10 @@ function applyState(state) {
     document.body.dataset.scene = "idle";
     kicker.textContent = "Waiting";
     headline.textContent = "Ready";
-    detail.textContent = "Waiting for Mellon or Automate.";
+    const temperature = temperatureLabel(state.temp);
+    detail.textContent = temperature
+      ? "Waiting for Mellon or Automate.  ·  " + temperature
+      : "Waiting for Mellon or Automate.";
     return;
   }
 
@@ -153,7 +173,7 @@ function applyState(state) {
   paintClock();
   if (!state.weather) {
     document.body.dataset.scene = "idle";
-    detail.textContent = "Loading weather.";
+    detail.textContent = ["Loading weather.", temperatureLabel(state.temp)].filter(Boolean).join("  ·  ");
     loadBrowserWeather(state);
     return;
   }
@@ -171,10 +191,7 @@ function paintClock() {
   if (!shown.weather) {
     return;
   }
-  const temperature = typeof shown.weather.temperature_c === "number"
-    ? Math.round(shown.weather.temperature_c) + "\u00b0C"
-    : "";
-  detail.textContent = [parts.date, shown.weather.status, temperature].filter(Boolean).join("  ·  ");
+  detail.textContent = [parts.date, shown.weather.status, temperatureLabel(shown.temp)].filter(Boolean).join("  ·  ");
 }
 
 async function loadOnce() {
@@ -190,6 +207,56 @@ async function loadOnce() {
     applyState(await response.json());
   } catch (_error) {
     return;
+  }
+}
+
+function setClickPressed(pressed) {
+  if (!clickButton) {
+    return;
+  }
+  clickButton.setAttribute("aria-pressed", pressed ? "true" : "false");
+}
+
+function sendTemperature(temperature) {
+  if (typeof temperature !== "number" || !Number.isFinite(temperature)) {
+    return;
+  }
+  fetch("/temp", {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ temp: temperature })
+  }).then(function (response) {
+    if (response.status === 401) {
+      window.location.assign("/login");
+    }
+  }).catch(function () {
+    return;
+  });
+}
+
+async function sendClick() {
+  if (!clickButton || clickButton.disabled) {
+    return;
+  }
+  clickButton.disabled = true;
+  setClickPressed(true);
+  try {
+    const response = await fetch("/click", { method: "POST", cache: "no-store" });
+    if (response.status === 401) {
+      window.location.assign("/login");
+      return;
+    }
+    if (!response.ok) {
+      setClickPressed(false);
+    }
+  } catch (_error) {
+    setClickPressed(false);
+  } finally {
+    clickButton.disabled = false;
+    window.setTimeout(function () {
+      setClickPressed(false);
+    }, 700);
   }
 }
 
@@ -228,6 +295,11 @@ if (starting) {
   applyState(starting);
 } else {
   loadOnce();
+}
+if (clickButton) {
+  clickButton.addEventListener("click", function () {
+    sendClick();
+  });
 }
 listen();
 window.setInterval(paintClock, 1000);

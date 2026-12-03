@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -64,12 +65,14 @@ class PageSnapshot:
     unix_time: int
     timezone_name: str
     place: Place | None
+    temp: int | None
 
 
 class PageController:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._mode = "idle"
+        self._temp: int | None = None
         self._place: Place | None = None
         self._listeners: list[asyncio.Queue[str]] = []
 
@@ -82,13 +85,26 @@ class PageController:
             if queue in self._listeners:
                 self._listeners.remove(queue)
 
-    def apply_database_status(self, raw_value: str | None) -> None:
-        mode = mode_for_status(raw_value)
+    def apply_database_row(self, raw_status: str | None, temp: int | None) -> None:
+        mode = mode_for_status(raw_status)
         with self._lock:
-            changed = self._mode != mode
+            mode_changed = self._mode != mode
+            temp_changed = self._temp != temp
             self._mode = mode
-        if changed:
+            self._temp = temp
+        if mode_changed:
             logger.info("Page mode set to %s", mode)
+        if temp_changed:
+            logger.info("Page temp set to %s", temp)
+        if mode_changed or temp_changed:
+            self.publish()
+
+    def remember_temp(self, temp: int) -> None:
+        with self._lock:
+            changed = self._temp != temp
+            self._temp = temp
+        if changed:
+            logger.info("Page temp set to %s", temp)
             self.publish()
 
     def publish(self) -> None:
@@ -102,12 +118,14 @@ class PageController:
         now = clock_now()
         with self._lock:
             mode = self._mode
+            temp = self._temp
         place = self._current_place() if mode == "automate" else None
         return PageSnapshot(
             mode=mode,
             unix_time=int(now.timestamp()),
             timezone_name=clock_zone_name(),
             place=place,
+            temp=temp,
         )
 
     def _current_place(self) -> Place:
@@ -246,23 +264,70 @@ def mode_for_status(raw_value: str | None) -> str:
     return "idle"
 
 
-def read_database_status() -> str | None:
+def database_temp(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if number != number or number in {float("inf"), float("-inf")}:
+        return None
+    return int(round(number))
+
+
+def read_database_row() -> tuple[str | None, int | None]:
     with psycopg.connect(database_url(), connect_timeout=10) as connection:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT status FROM state LIMIT 1")
+            cursor.execute("SELECT status, temp FROM state LIMIT 1")
             row = cursor.fetchone()
-    if row is None or not isinstance(row[0], str):
-        return None
-    return row[0]
+    if row is None:
+        return None, None
+    status = row[0] if isinstance(row[0], str) else None
+    return status, database_temp(row[1])
+
+
+def set_click_flag() -> bool:
+    with psycopg.connect(database_url(), connect_timeout=10) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE state SET click = 1 WHERE ctid = (SELECT ctid FROM state LIMIT 1)")
+            return cursor.rowcount == 1
+
+
+def temp_from_payload(payload: Any) -> int:
+    if not isinstance(payload, dict):
+        raise ValueError("temp")
+    value = payload.get("temp")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("temp")
+    number = float(value)
+    if number != number or number in {float("inf"), float("-inf")}:
+        raise ValueError("temp")
+    return int(round(number))
+
+
+def set_state_temp(temp: int) -> bool:
+    with psycopg.connect(database_url(), connect_timeout=10) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE state SET temp = %s WHERE ctid = (SELECT ctid FROM state LIMIT 1)",
+                (temp,),
+            )
+            return cursor.rowcount == 1
 
 
 async def refresh_page_from_database() -> None:
     try:
-        status = await asyncio.to_thread(read_database_status)
+        status, temp = await asyncio.to_thread(read_database_row)
     except (psycopg.Error, OSError):
         logger.warning("Could not read the status")
         return
-    controller.apply_database_status(status)
+    controller.apply_database_row(status, temp)
 
 
 async def watch_database_status(stop: asyncio.Event) -> None:
@@ -295,6 +360,7 @@ def snapshot_payload(snapshot: PageSnapshot) -> dict[str, Any]:
         "mode": snapshot.mode,
         "unix": snapshot.unix_time,
         "timezone": snapshot.timezone_name,
+        "temp": snapshot.temp,
     }
     if snapshot.place is not None:
         payload["place"] = {
@@ -342,6 +408,36 @@ async def main_page() -> HTMLResponse:
     page = INDEX_PATH.read_text(encoding="utf-8")
     payload = json.dumps(snapshot_payload(controller.snapshot())).replace("<", "\\u003c")
     return HTMLResponse(page.replace("/*STATE*/null", payload))
+
+
+@app.post("/click")
+async def mark_click() -> JSONResponse:
+    try:
+        updated = await asyncio.to_thread(set_click_flag)
+    except (psycopg.Error, OSError):
+        logger.warning("Could not set click")
+        raise HTTPException(status_code=503, detail="Could not set click") from None
+    if not updated:
+        raise HTTPException(status_code=404, detail="No state row")
+    return JSONResponse({"click": 1})
+
+
+@app.post("/temp")
+async def update_temp(request: Request) -> JSONResponse:
+    try:
+        payload = json.loads((await request.body()).decode("utf-8"))
+        temp = temp_from_payload(payload)
+    except (json.JSONDecodeError, UnicodeError, ValueError):
+        raise HTTPException(status_code=400, detail="temp must be a number") from None
+    try:
+        updated = await asyncio.to_thread(set_state_temp, temp)
+    except (psycopg.Error, OSError):
+        logger.warning("Could not set temp")
+        raise HTTPException(status_code=503, detail="Could not set temp") from None
+    if not updated:
+        raise HTTPException(status_code=404, detail="No state row")
+    controller.remember_temp(temp)
+    return JSONResponse({"temp": temp})
 
 
 @app.get("/state")
