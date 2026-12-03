@@ -96,15 +96,16 @@ function loadBrowserWeather(state) {
       }
       const described = describeWeather(code, isDayValue === 1);
       const temperature = typeof current.temperature_2m === "number" ? current.temperature_2m : null;
+      sendTemperature(temperature);
       applyState({
         mode: "automate",
         unix: shown.unix,
         timezone: shown.timezone,
         place: place,
+        temp: typeof shown.temp === "number" ? shown.temp : null,
         weather: {
           status: described.status,
           scene: described.scene,
-          temperature_c: temperature,
           place: place.name || "Here"
         }
       });
@@ -114,12 +115,27 @@ function loadBrowserWeather(state) {
         return;
       }
       document.body.dataset.scene = "cloudy";
-      detail.textContent = "Weather unavailable";
+      detail.textContent = ["Weather unavailable", temperatureLabel(shown.temp)].filter(Boolean).join("  ·  ");
     });
 }
 
+function temperatureLabel(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "";
+  }
+  return Math.round(value) + "\u00b0C";
+}
+
 function applyState(state) {
-  shown = state;
+  const next = Object.assign({}, state);
+  if (!Object.prototype.hasOwnProperty.call(state, "temp") && shown && typeof shown.temp === "number") {
+    next.temp = shown.temp;
+  }
+  if (!next.weather && shown && shown.weather && (next.mode || "idle") === "automate" && shown.mode === "automate") {
+    next.weather = shown.weather;
+  }
+  shown = next;
+  state = next;
   if (typeof state.unix === "number") {
     clockMark = {
       unix: state.unix,
@@ -145,7 +161,10 @@ function applyState(state) {
     document.body.dataset.scene = "idle";
     kicker.textContent = "Waiting";
     headline.textContent = "Ready";
-    detail.textContent = "Waiting for Mellon or Automate.";
+    const temperature = temperatureLabel(state.temp);
+    detail.textContent = temperature
+      ? "Waiting for Mellon or Automate.  ·  " + temperature
+      : "Waiting for Mellon or Automate.";
     return;
   }
 
@@ -154,7 +173,7 @@ function applyState(state) {
   paintClock();
   if (!state.weather) {
     document.body.dataset.scene = "idle";
-    detail.textContent = "Loading weather.";
+    detail.textContent = ["Loading weather.", temperatureLabel(state.temp)].filter(Boolean).join("  ·  ");
     loadBrowserWeather(state);
     return;
   }
@@ -172,10 +191,7 @@ function paintClock() {
   if (!shown.weather) {
     return;
   }
-  const temperature = typeof shown.weather.temperature_c === "number"
-    ? Math.round(shown.weather.temperature_c) + "\u00b0C"
-    : "";
-  detail.textContent = [parts.date, shown.weather.status, temperature].filter(Boolean).join("  ·  ");
+  detail.textContent = [parts.date, shown.weather.status, temperatureLabel(shown.temp)].filter(Boolean).join("  ·  ");
 }
 
 async function loadOnce() {
@@ -199,6 +215,24 @@ function setClickPressed(pressed) {
     return;
   }
   clickButton.setAttribute("aria-pressed", pressed ? "true" : "false");
+}
+
+function sendTemperature(temperature) {
+  if (typeof temperature !== "number" || !Number.isFinite(temperature)) {
+    return;
+  }
+  fetch("/temp", {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ temp: temperature })
+  }).then(function (response) {
+    if (response.status === 401) {
+      window.location.assign("/login");
+    }
+  }).catch(function () {
+    return;
+  });
 }
 
 async function sendClick() {
