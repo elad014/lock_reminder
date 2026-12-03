@@ -199,6 +199,14 @@ body[data-scene="idle"] .sky {
   line-height: 0.9;
 }
 
+.boiler {
+  margin: 0 0 0.45rem;
+  font-family: "Segoe UI", sans-serif;
+  font-weight: 500;
+  font-size: clamp(1.15rem, 2.6vw, 1.8rem);
+  line-height: 1.2;
+}
+
 .detail {
   margin: 1rem 0 0;
   max-width: 36rem;

@@ -485,7 +485,7 @@ async def require_password(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
-    if request.url.path in PUBLIC_PATHS:
+    if request.url.path in PUBLIC_PATHS or (request.method == "POST" and request.url.path == "/temp"):
         return await call_next(request)
     if session_request(request):
         return await call_next(request)
