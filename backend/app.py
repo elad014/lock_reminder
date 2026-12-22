@@ -324,8 +324,8 @@ def set_state_temp(temp: int) -> bool:
 async def refresh_page_from_database() -> None:
     try:
         status, temp = await asyncio.to_thread(read_database_row)
-    except (psycopg.Error, OSError):
-        logger.warning("Could not read the status")
+    except (psycopg.Error, OSError) as error:
+        logger.warning("Could not read the status: %s", error)
         return
     controller.apply_database_row(status, temp)
 
