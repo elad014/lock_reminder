@@ -1,0 +1,218 @@
+#include <SPI.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <GxEPD2_BW.h>
+#include <Fonts/FreeSansBold24pt7b.h>
+#include "screen_secrets.h"
+
+static const uint8_t EPD_CS = 10;
+static const uint8_t EPD_DC = 9;
+static const uint8_t EPD_RST = 8;
+static const uint8_t EPD_BUSY = 13;
+static const int8_t EPD_SCK = 12;
+static const int8_t EPD_MOSI = 11;
+
+static const int16_t EDGE_MARGIN = 6;
+static const unsigned long READ_INTERVAL_MS = 5000;
+static const unsigned long MIN_REDRAW_MS = 15000;
+
+static const char SUPABASE_URL[] = "https://nougfvkytefrfkstxfyx.supabase.co/rest/v1/state?select=temp&id=eq.1";
+
+GxEPD2_BW<GxEPD2_213_B74, GxEPD2_213_B74::HEIGHT> display(
+  GxEPD2_213_B74(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY)
+);
+
+char shownText[16] = "";
+unsigned long lastReadMs = 0;
+unsigned long lastDrawMs = 0;
+bool hasRead = false;
+
+bool connectWifi(void) {
+  if (WiFi.status() == WL_CONNECTED) {
+    return true;
+  }
+  Serial.println("Joining Wi-Fi");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  const unsigned long startedMs = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startedMs < 20000) {
+    delay(250);
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Wi-Fi did not connect");
+    return false;
+  }
+  Serial.print("Wi-Fi address ");
+  Serial.println(WiFi.localIP());
+  return true;
+}
+
+void stopWifi(void) {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(100);
+}
+
+bool copyPrettyNumber(const String& number, char* text, size_t textSize) {
+  const float value = number.toFloat();
+  const long rounded = lroundf(value);
+  const String pretty = (fabsf(value - static_cast<float>(rounded)) < 0.05f) ? String(rounded) : String(value, 1);
+  if (pretty.length() + 1 > textSize) {
+    return false;
+  }
+  pretty.toCharArray(text, textSize);
+  return true;
+}
+
+bool parseTemp(const String& body, char* text, size_t textSize) {
+  const int keyAt = body.indexOf("\"temp\"");
+  if (keyAt < 0) {
+    return false;
+  }
+  int index = body.indexOf(':', keyAt);
+  if (index < 0) {
+    return false;
+  }
+  index += 1;
+  while (index < static_cast<int>(body.length()) && isspace(static_cast<unsigned char>(body.charAt(index)))) {
+    index += 1;
+  }
+  if (index >= static_cast<int>(body.length()) || body.startsWith("null", index)) {
+    return false;
+  }
+  if (body.charAt(index) == '"') {
+    index += 1;
+  }
+  int end = index;
+  if (end < static_cast<int>(body.length()) && (body.charAt(end) == '-' || body.charAt(end) == '+')) {
+    end += 1;
+  }
+  bool sawDigit = false;
+  bool sawDot = false;
+  while (end < static_cast<int>(body.length())) {
+    const char letter = body.charAt(end);
+    if (letter >= '0' && letter <= '9') {
+      sawDigit = true;
+      end += 1;
+      continue;
+    }
+    if (letter == '.' && !sawDot) {
+      sawDot = true;
+      end += 1;
+      continue;
+    }
+    break;
+  }
+  if (!sawDigit) {
+    return false;
+  }
+  return copyPrettyNumber(body.substring(index, end), text, textSize);
+}
+
+bool readTempText(char* text, size_t textSize) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  if (!http.begin(client, SUPABASE_URL)) {
+    Serial.println("Supabase connection did not start");
+    return false;
+  }
+  http.setTimeout(15000);
+  http.addHeader("apikey", SUPABASE_KEY);
+  const int statusCode = http.GET();
+  const String body = http.getString();
+  http.end();
+  if (statusCode != 200) {
+    Serial.print("Supabase HTTP ");
+    Serial.println(statusCode);
+    Serial.println(body.substring(0, 180));
+    return false;
+  }
+  if (!parseTemp(body, text, textSize)) {
+    Serial.println("No temp in reply:");
+    Serial.println(body.substring(0, 240));
+    return false;
+  }
+  Serial.print("temp ");
+  Serial.println(text);
+  return true;
+}
+
+void showCentered(const char* text) {
+  display.setRotation(1);
+  display.setTextColor(GxEPD_BLACK);
+  display.setTextWrap(false);
+
+  display.setFont(&FreeSansBold24pt7b);
+  const int16_t maxWidth = static_cast<int16_t>(display.width()) - 2 * EDGE_MARGIN;
+  const int16_t maxHeight = static_cast<int16_t>(display.height()) - 2 * EDGE_MARGIN;
+  int16_t boundX = 0;
+  int16_t boundY = 0;
+  uint16_t boundW = 0;
+  uint16_t boundH = 0;
+  uint8_t textSize = 4;
+  while (true) {
+    display.setTextSize(textSize);
+    display.getTextBounds(text, 0, 0, &boundX, &boundY, &boundW, &boundH);
+    if ((static_cast<int16_t>(boundW) <= maxWidth && static_cast<int16_t>(boundH) <= maxHeight) || textSize == 1) {
+      break;
+    }
+    textSize -= 1;
+  }
+  const int16_t cursorX = (static_cast<int16_t>(display.width()) - static_cast<int16_t>(boundW)) / 2 - boundX;
+  const int16_t cursorY = (static_cast<int16_t>(display.height()) - static_cast<int16_t>(boundH)) / 2 - boundY;
+
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setCursor(cursorX, cursorY);
+    display.print(text);
+  } while (display.nextPage());
+  display.hibernate();
+  lastDrawMs = millis();
+}
+
+void drawWithRadioOff(const char* text) {
+  const bool wasOnline = WiFi.status() == WL_CONNECTED;
+  stopWifi();
+  showCentered(text);
+  if (wasOnline) {
+    connectWifi();
+  }
+}
+
+void setup(void) {
+  Serial.begin(115200);
+  delay(1000);
+  SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
+  display.init(115200, true, 50, false);
+  strncpy(shownText, "--", sizeof(shownText) - 1);
+  showCentered(shownText);
+  connectWifi();
+}
+
+void loop(void) {
+  const unsigned long nowMs = millis();
+  if (hasRead && nowMs - lastReadMs < READ_INTERVAL_MS) {
+    delay(50);
+    return;
+  }
+  lastReadMs = nowMs;
+  hasRead = true;
+  if (!connectWifi()) {
+    return;
+  }
+  char text[16];
+  if (!readTempText(text, sizeof(text))) {
+    return;
+  }
+  const bool changed = strcmp(text, shownText) != 0;
+  const bool firstValue = strcmp(shownText, "--") == 0;
+  if (changed && (firstValue || nowMs - lastDrawMs >= MIN_REDRAW_MS)) {
+    strncpy(shownText, text, sizeof(shownText) - 1);
+    shownText[sizeof(shownText) - 1] = '\0';
+    drawWithRadioOff(shownText);
+  }
+}

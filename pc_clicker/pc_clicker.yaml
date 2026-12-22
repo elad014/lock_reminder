@@ -36,6 +36,8 @@ text_sensor:
 http_request:
   verify_ssl: false
   timeout: 10s
+  tls_buffer_size_rx: 16384
+  tls_buffer_size_tx: 1024
 
 switch:
   - platform: gpio
@@ -75,13 +77,14 @@ interval:
               - not:
                   script.is_running: pulse_click
           then:
-            - http_request.post:
-                url: https://ep-cool-water-be4054d3.c-9.us-east-2.aws.neon.tech/sql
+            - http_request.send:
+                method: PATCH
+                url: https://nougfvkytefrfkstxfyx.supabase.co/rest/v1/state?id=eq.1&click=eq.1
                 request_headers:
                   Content-Type: application/json
-                  Neon-Connection-String: !secret neon_connection_string
-                json:
-                  query: "UPDATE state SET click = 0 WHERE click = 1 RETURNING click"
+                  apikey: !secret supabase_key
+                  Prefer: return=representation
+                body: '{"click":0}'
                 capture_response: true
                 max_response_buffer_size: 2048
                 on_response:
@@ -90,15 +93,10 @@ interval:
                         condition:
                           lambda: |-
                             if (response->status_code != 200) {
-                              ESP_LOGW("neon", "HTTP %d: %s", response->status_code, body.c_str());
+                              ESP_LOGW("supabase", "HTTP %d: %s", response->status_code, body.c_str());
                               return false;
                             }
-                            bool claimed = false;
-                            json::parse_json(body, [&claimed](JsonObject root) -> bool {
-                              claimed = root["rowCount"].as<int>() == 1;
-                              return true;
-                            });
-                            return claimed;
+                            return body.find("\"click\"") != std::string::npos;
                         then:
                           - logger.log: "click = 1 -> pulsing GPIO2 and reset to 0"
                           - script.execute: pulse_click
@@ -106,4 +104,4 @@ interval:
                   then:
                     - logger.log:
                         level: WARN
-                        format: "Neon request failed"
+                        format: "Supabase request failed"

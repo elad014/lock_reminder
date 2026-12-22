@@ -1,0 +1,167 @@
+#include <Arduino.h>
+#include <SoftwareSerial.h>
+#include <math.h>
+
+// =============================
+// Pin configuration
+// =============================
+#define TEMP_PIN A0
+#define SIM_RX 12  // GPIO12, labeled D6 on a D1 mini. Receives from SIM900 TX
+#define SIM_TX 13  // GPIO13, labeled D7 on a D1 mini. Sends to SIM900 RX
+
+SoftwareSerial sim900(SIM_RX, SIM_TX);
+
+// =============================
+// Thermistor configuration
+// =============================
+const float SERIES_RESISTOR = 9600.0;       // Measured resistor: 9.6K
+const float NOMINAL_RESISTANCE = 10000.0;   // NTC 10K at 25C
+const float NOMINAL_TEMPERATURE = 25.0;     // Celsius
+const float BETA = 3950.0;                  // Assumed Beta value
+
+// =============================
+// Server & APN configuration
+// =============================
+const char* APN = "internet";               // החלף ל-APN של הספק הסלולרי שלך
+const char* SERVER_URL = "https://lock-reminder.onrender.com/temp";
+
+unsigned long lastSendTime = 0;
+const unsigned long SEND_INTERVAL_MS = 15000; // שליחה כל 15 שניות
+
+void sendAT(const char* cmd, int waitMs = 1000) {
+  sim900.println(cmd);
+  unsigned long start = millis();
+  while (millis() - start < (unsigned long)waitMs) {
+    while (sim900.available()) {
+      Serial.write(sim900.read());
+    }
+  }
+}
+
+bool modemWaitFor(const char* token, unsigned long timeoutMs) {
+  String buffer;
+  const unsigned long startedMs = millis();
+  while (millis() - startedMs < timeoutMs) {
+    while (sim900.available()) {
+      const char letter = static_cast<char>(sim900.read());
+      Serial.write(letter);
+      buffer += letter;
+      if (buffer.length() > 240) {
+        buffer.remove(0, buffer.length() - 240);
+      }
+      if (buffer.indexOf(token) >= 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void initGPRS() {
+  Serial.println("Initializing SIM900 GPRS...");
+  sendAT("AT", 1000);
+  sendAT("AT+CPIN?", 1000);
+  sendAT("AT+CREG?", 2000);
+  sendAT("AT+SAPBR=0,1", 2000);
+  sendAT("AT+SAPBR=3,1,\"CONTYPE\",\"GPRS\"", 1000);
+
+  String apnCmd = "AT+SAPBR=3,1,\"APN\",\"" + String(APN) + "\"";
+  sendAT(apnCmd.c_str(), 1000);
+  sendAT("AT+SAPBR=1,1", 8000);
+  sendAT("AT+SAPBR=2,1", 2000);
+}
+
+void sendTempToServer(float tempValue) {
+  const String body = "{\"temp\":" + String(tempValue, 1) + "}";
+  Serial.println("POST " + String(SERVER_URL));
+  Serial.println(body);
+
+  sendAT("AT+HTTPTERM", 1000);
+  sendAT("AT+HTTPINIT", 2000);
+  sendAT("AT+HTTPPARA=\"CID\",1", 1000);
+  sendAT("AT+HTTPSSL=1", 1000);
+  sendAT((String("AT+HTTPPARA=\"URL\",\"") + SERVER_URL + "\"").c_str(), 1000);
+  sendAT("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 1000);
+
+  const String dataCmd = "AT+HTTPDATA=" + String(body.length()) + ",20000";
+  sim900.println(dataCmd);
+  if (!modemWaitFor("DOWNLOAD", 8000)) {
+    Serial.println("SIM900 did not accept the body");
+    sendAT("AT+HTTPTERM", 1000);
+    return;
+  }
+
+  sim900.print(body);
+  if (!modemWaitFor("OK", 8000)) {
+    Serial.println("SIM900 did not store the body");
+    sendAT("AT+HTTPTERM", 1000);
+    return;
+  }
+
+  sim900.println("AT+HTTPACTION=1");
+  if (!modemWaitFor("+HTTPACTION:", 60000)) {
+    Serial.println("SIM900 POST did not finish");
+  }
+  sendAT("AT+HTTPTERM", 1000);
+}
+
+float readTemperatureC() {
+  int adcValue = analogRead(TEMP_PIN);
+  if (adcValue <= 0 || adcValue >= 1023) {
+    return NAN;
+  }
+
+  float resistance = SERIES_RESISTOR *
+                     ((float)adcValue / (1023.0 - adcValue));
+
+  float steinhart = resistance / NOMINAL_RESISTANCE;
+  steinhart = log(steinhart);
+  steinhart /= BETA;
+  steinhart += 1.0 / (NOMINAL_TEMPERATURE + 273.15);
+  steinhart = 1.0 / steinhart;
+
+  float temperature = steinhart - 273.15;
+  return temperature + 3.0;
+}
+
+void setup() {
+  Serial.begin(115200);
+  sim900.begin(9600);
+  delay(1500);
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("ESP8266 NTC + SIM900 -> lock-reminder");
+  Serial.println("==============================");
+
+  initGPRS();
+}
+
+void loop() {
+  int adcValue = analogRead(TEMP_PIN);
+  float finalTemp = readTemperatureC();
+
+  if (isnan(finalTemp)) {
+    Serial.println("ERROR: Invalid ADC reading");
+    delay(1000);
+    return;
+  }
+
+  float resistance = SERIES_RESISTOR *
+                     ((float)adcValue / (1023.0 - adcValue));
+
+  Serial.print("ADC: ");
+  Serial.print(adcValue);
+  Serial.print(" | Resistance: ");
+  Serial.print(resistance, 1);
+  Serial.print(" Ohm | Temperature: ");
+  Serial.print(finalTemp, 2);
+  Serial.println(" C");
+
+  if (millis() - lastSendTime >= SEND_INTERVAL_MS) {
+    lastSendTime = millis();
+    sendTempToServer(finalTemp);
+  }
+
+  delay(1000);
+}

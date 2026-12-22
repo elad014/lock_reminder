@@ -5,4 +5,5 @@ backend/.venv
 esp/old_version/config.h
 esp/esphome_version/secrets.yaml
 pc_clicker/secrets.yaml
+esp/boiler/screen_secrets.h
 **/.esphome/

@@ -3,7 +3,7 @@ esphome:
   friendly_name: Lock reminder
 
 esp8266:
-  board: esp01_1m
+  board: esp12e
 
 logger:
   baud_rate: 115200
@@ -26,7 +26,7 @@ wifi:
 http_request:
   verify_ssl: false
   timeout: 15s
-  tls_buffer_size_rx: 6144
+  tls_buffer_size_rx: 16384
   tls_buffer_size_tx: 1024
 
 binary_sensor:
@@ -44,16 +44,16 @@ binary_sensor:
         - lambda: |-
             WiFi.setSleepMode(WIFI_NONE_SLEEP);
         - http_request.post:
-            url: https://ep-cool-water-be4054d3.c-9.us-east-2.aws.neon.tech/sql
+            url: https://nougfvkytefrfkstxfyx.supabase.co/rest/v1/state?on_conflict=id
             request_headers:
               Content-Type: application/json
-              Neon-Connection-String: !secret neon_connection_string
-            body: >-
-              {"query":"WITH updated AS ( UPDATE state SET status = 'Mellon' WHERE ctid = (SELECT ctid FROM state LIMIT 1) RETURNING status ) INSERT INTO state (status) SELECT 'Mellon' WHERE NOT EXISTS (SELECT 1 FROM updated)","params":[]}
+              apikey: !secret supabase_key
+              Prefer: resolution=merge-duplicates,return=minimal
+            body: '{"id":1,"status":"Mellon"}'
             on_response:
               then:
                 - logger.log:
-                    format: "Neon HTTP %d"
+                    format: "Supabase HTTP %d"
                     args:
                       - response->status_code
         - lambda: |-
@@ -63,16 +63,16 @@ binary_sensor:
         - lambda: |-
             WiFi.setSleepMode(WIFI_NONE_SLEEP);
         - http_request.post:
-            url: https://ep-cool-water-be4054d3.c-9.us-east-2.aws.neon.tech/sql
+            url: https://nougfvkytefrfkstxfyx.supabase.co/rest/v1/state?on_conflict=id
             request_headers:
               Content-Type: application/json
-              Neon-Connection-String: !secret neon_connection_string
-            body: >-
-              {"query":"WITH updated AS ( UPDATE state SET status = 'Automate' WHERE ctid = (SELECT ctid FROM state LIMIT 1) RETURNING status ) INSERT INTO state (status) SELECT 'Automate' WHERE NOT EXISTS (SELECT 1 FROM updated)","params":[]}
+              apikey: !secret supabase_key
+              Prefer: resolution=merge-duplicates,return=minimal
+            body: '{"id":1,"status":"Automate"}'
             on_response:
               then:
                 - logger.log:
-                    format: "Neon HTTP %d"
+                    format: "Supabase HTTP %d"
                     args:
                       - response->status_code
         - lambda: |-
